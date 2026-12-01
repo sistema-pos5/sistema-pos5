@@ -41,6 +41,7 @@ control_supabase = {
     "last_sync_at": None,
     "last_sync_status": "pendiente",
     "last_sync_message": "",
+    "mode": "Automatico",
 }
 dual_lock = threading.RLock()
 
@@ -201,7 +202,8 @@ def _ciclo_sincronizacion():
                     respaldo = 2 if activo == 1 else 1
                     inicio = _parse_fecha(control_supabase.get("period_started_at"))
                     ultima = _parse_fecha(control_supabase.get("last_sync_at"))
-                    toca_rotar = inicio is None or ahora - inicio >= DURACION_CICLO
+                    modo = str(control_supabase.get("mode", "Automatico")).capitalize()
+                    toca_rotar = modo == "Automatico" and (inicio is None or ahora - inicio >= DURACION_CICLO)
                     toca_sincronizar = ultima is None or ahora - ultima >= INTERVALO_SINCRONIZACION
                     if toca_rotar or toca_sincronizar:
                         # La rotación solo ocurre si la copia final termina correctamente.
@@ -316,7 +318,7 @@ def respaldar_productos_antes_de_cambio(productos, motivo):
         print(f"Error creando respaldo previo de productos: {e}")
         return False
 
-def guardar_productos_seguro(productos_nuevos, productos_antes=None, motivo="cambio"):
+def guardar_productos_seguro(productos_nuevos, productos_antes=None, motivo="cambio", permitir_eliminacion=False):
     """
     Único punto de escritura del catálogo. Nunca permite reducir la cantidad de
     productos ni aceptar un catálogo que pierda una identidad existente.
@@ -326,11 +328,12 @@ def guardar_productos_seguro(productos_nuevos, productos_antes=None, motivo="cam
     if productos_antes is not None:
         antes = {str(p.get("id", "")).strip() for p in productos_antes if isinstance(p, dict) and str(p.get("id", "")).strip()}
         despues = {str(p.get("id", "")).strip() for p in productos_nuevos if isinstance(p, dict) and str(p.get("id", "")).strip()}
-        if len(productos_nuevos) < len(productos_antes):
-            return False, "Protección anti-pérdida: el catálogo no puede reducir su cantidad de productos"
-        faltantes = antes - despues
-        if faltantes:
-            return False, f"Protección anti-pérdida: faltan {len(faltantes)} ID(s) existentes en el nuevo catálogo"
+        if not permitir_eliminacion:
+            if len(productos_nuevos) < len(productos_antes):
+                return False, "Protección anti-pérdida: el catálogo no puede reducir su cantidad de productos"
+            faltantes = antes - despues
+            if faltantes:
+                return False, f"Protección anti-pérdida: faltan {len(faltantes)} ID(s) existentes en el nuevo catálogo"
     if not respaldar_productos_antes_de_cambio(productos_antes if productos_antes is not None else productos_nuevos, motivo):
         return False, "No se pudo crear respaldo de seguridad"
     if not guardar_json("server_productos", productos_nuevos):
@@ -762,16 +765,47 @@ def manejar_productos():
             return jsonify({"error": msg_save}), 500
         return jsonify({"status": "success", "message": "Producto creado", "producto": nuevo_prod, "productos": productos, "catalogo_version": catalogo_version}), 201
 
+@app.route('/productos/eliminados', methods=['GET'])
+def listar_productos_eliminados():
+    ids = leer_json("server_productos_eliminados", [])
+    if not isinstance(ids, list):
+        ids = []
+    return jsonify({"ids": [str(x) for x in ids]}), 200
+
 @app.route('/productos/<prod_id>', methods=['DELETE'])
 def eliminar_producto_servidor(prod_id):
-    # PROTECCIÓN PERMANENTE: el POS no permite eliminar productos.
-    # Se mantiene la ruta solo por compatibilidad con clientes antiguos,
-    # pero jamás modifica server_productos.
-    return jsonify({
-        "error": "Eliminación de productos desactivada permanentemente para proteger el inventario.",
-        "producto_id": str(prod_id),
-        "catalogo_modificado": False
-    }), 405
+    # La interfaz del POS solo muestra esta acción al Administrador.
+    # Se conserva una lista de bajas para que las bóvedas locales no restauren
+    # accidentalmente un producto eliminado al sincronizar.
+    with operaciones_lock:
+        try:
+            productos = leer_productos_estricto()
+        except Exception as e:
+            return jsonify({"error": "No se pudo leer el catálogo; no se eliminó nada.", "detalle": str(e)}), 503
+        pid = str(prod_id or "").strip()
+        coincidencias = [p for p in productos if str(p.get("id", "")).strip() == pid]
+        if not pid or len(coincidencias) != 1:
+            return jsonify({"error": "Producto no encontrado o ID ambiguo; no se eliminó nada."}), 404
+        producto = dict(coincidencias[0])
+        antes = [dict(x) for x in productos]
+        nuevos = [p for p in productos if str(p.get("id", "")).strip() != pid]
+        ok, mensaje = guardar_productos_seguro(nuevos, antes, "eliminar_producto_administrador", permitir_eliminacion=True)
+        if not ok:
+            return jsonify({"error": mensaje, "catalogo_modificado": False}), 500
+        try:
+            ids = leer_json("server_productos_eliminados", [])
+            if not isinstance(ids, list):
+                ids = []
+            if pid not in [str(x) for x in ids]:
+                ids.append(pid)
+            if not guardar_json("server_productos_eliminados", ids):
+                # Restaurar el catálogo si no se pudo guardar la marca de baja.
+                restaurado, _ = guardar_productos_seguro(antes, nuevos, "revertir_eliminacion_fallida", permitir_eliminacion=True)
+                return jsonify({"error": "No se pudo registrar la baja; se intentó restaurar el producto.", "restaurado": restaurado}), 500
+        except Exception as e:
+            restaurado, _ = guardar_productos_seguro(antes, nuevos, "revertir_eliminacion_fallida", permitir_eliminacion=True)
+            return jsonify({"error": f"No se pudo registrar la baja: {e}", "restaurado": restaurado}), 500
+        return jsonify({"status": "success", "message": f"Producto {producto.get('nombre', pid)} eliminado del catálogo.", "producto_id": pid, "catalogo_modificado": True, "catalogo_version": catalogo_version}), 200
 
 # --- RUTAS DE VENTAS Y REVERSIÓN ---
 @app.route('/ventas', methods=['GET', 'POST'])
@@ -1070,6 +1104,43 @@ def index():
         "version": SERVER_API_VERSION
     }), 200
 
+@app.route('/supabase/control', methods=['POST'])
+def controlar_supabase():
+    """Permite al POS cambiar el modo o solicitar una rotación sincronizada."""
+    global supabase
+    datos = request.get_json(silent=True) or {}
+    with dual_lock:
+        if len(supabase_clients) != 2:
+            return jsonify({"error": "Los dos proyectos Supabase no están configurados."}), 503
+        modo = datos.get("modo")
+        if modo is not None:
+            modo = str(modo).strip().capitalize()
+            if modo not in ("Automatico", "Manual"):
+                return jsonify({"error": "Modo inválido. Usa Automatico o Manual."}), 400
+            control_supabase["mode"] = modo
+            _persistir_control_en_ambos()
+            return jsonify({"ok": True, "modo": modo, "message": f"Modo {modo} guardado."}), 200
+
+        if datos.get("accion") == "cambiar_ahora":
+            activo = int(control_supabase.get("active", 1))
+            destino = 2 if activo == 1 else 1
+            ok, mensaje = _sincronizar_proyecto(activo, destino)
+            control_supabase["last_sync_status"] = "correcta" if ok else "error"
+            control_supabase["last_sync_message"] = mensaje
+            if not ok:
+                _persistir_control_en_ambos()
+                return jsonify({"ok": False, "error": mensaje, "supabase_activo": activo}), 503
+            ahora = _utc_now()
+            control_supabase["active"] = destino
+            control_supabase["period_started_at"] = _fecha_iso(ahora)
+            control_supabase["last_sync_at"] = _fecha_iso(ahora)
+            supabase = supabase_clients[destino]
+            _persistir_control_en_ambos()
+            return jsonify({"ok": True, "supabase_activo": destino, "message": f"Sincronización correcta. Supabase {destino} ahora está activo."}), 200
+
+        return jsonify({"error": "Solicitud no reconocida."}), 400
+
+
 @app.route('/supabase/estado', methods=['GET'])
 def estado_supabase():
     inicio = _parse_fecha(control_supabase.get("period_started_at"))
@@ -1078,6 +1149,7 @@ def estado_supabase():
         "ok": bool(supabase),
         "doble_supabase": len(supabase_clients) == 2,
         "supabase_activo": control_supabase.get("active"),
+        "modo": control_supabase.get("mode", "Automatico"),
         "ultima_sincronizacion": control_supabase.get("last_sync_at"),
         "estado_sincronizacion": control_supabase.get("last_sync_status"),
         "detalle_sincronizacion": control_supabase.get("last_sync_message"),
