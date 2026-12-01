@@ -7,25 +7,226 @@ from email.mime.multipart import MIMEMultipart
 from supabase import create_client
 
 app = Flask(__name__)
-SERVER_API_VERSION = "6.0-INTEGRIDAD"
+SERVER_API_VERSION = "7.0-DUAL-SUPABASE"
 
-# --- CONFIGURACIÓN DE SUPABASE ---
-SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip()
-SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "").strip()
+# --- CONFIGURACIÓN DE DOS PROYECTOS SUPABASE ---
+# Render: SUPABASE_URL_1 / SUPABASE_KEY_1 (principal inicial)
+#         SUPABASE_URL_2 / SUPABASE_KEY_2 (secundario)
+# SUPABASE_URL y SUPABASE_KEY antiguos se aceptan como respaldo del proyecto 1.
+from datetime import datetime, timezone, timedelta
 
-# Limpiar posibles comillas o espacios extras en las variables de entorno
-if SUPABASE_URL.startswith('"') and SUPABASE_URL.endswith('"'):
-    SUPABASE_URL = SUPABASE_URL[1:-1]
-if SUPABASE_KEY.startswith('"') and SUPABASE_KEY.endswith('"'):
-    SUPABASE_KEY = SUPABASE_KEY[1:-1]
+CONTROL_KEY = "__dual_supabase_control__"
+INTERVALO_SINCRONIZACION = timedelta(hours=3)
+DURACION_CICLO = timedelta(days=3)
+TAMANO_LOTE_SINCRONIZACION = 200
 
-supabase = None
-if SUPABASE_URL and SUPABASE_KEY:
+
+def _limpiar_env(nombre, alternativa=""):
+    valor = os.environ.get(nombre, alternativa).strip()
+    if len(valor) >= 2 and valor[0] == valor[-1] and valor[0] in ('"', "'"):
+        valor = valor[1:-1].strip()
+    return valor
+
+
+SUPABASE_URL_1 = _limpiar_env("SUPABASE_URL_1", _limpiar_env("SUPABASE_URL"))
+SUPABASE_KEY_1 = _limpiar_env("SUPABASE_KEY_1", _limpiar_env("SUPABASE_KEY"))
+SUPABASE_URL_2 = _limpiar_env("SUPABASE_URL_2")
+SUPABASE_KEY_2 = _limpiar_env("SUPABASE_KEY_2")
+
+supabase_clients = {}
+supabase = None  # Cliente activo usado por todas las rutas existentes.
+control_supabase = {
+    "active": 1,
+    "period_started_at": None,
+    "last_sync_at": None,
+    "last_sync_status": "pendiente",
+    "last_sync_message": "",
+}
+dual_lock = threading.RLock()
+
+
+def _utc_now():
+    return datetime.now(timezone.utc)
+
+
+def _fecha_iso(fecha):
+    return fecha.astimezone(timezone.utc).isoformat()
+
+
+def _parse_fecha(valor):
     try:
-        supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
-        print("Conexión con Supabase inicializada correctamente.")
+        fecha = datetime.fromisoformat(str(valor).replace("Z", "+00:00"))
+        if fecha.tzinfo is None:
+            fecha = fecha.replace(tzinfo=timezone.utc)
+        return fecha.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _crear_clientes_supabase():
+    global supabase
+    if SUPABASE_URL_1 and SUPABASE_KEY_1:
+        try:
+            supabase_clients[1] = create_client(SUPABASE_URL_1, SUPABASE_KEY_1)
+            print("Supabase 1 inicializado correctamente.")
+        except Exception as e:
+            print(f"Error creando cliente Supabase 1: {e}")
+    if SUPABASE_URL_2 and SUPABASE_KEY_2:
+        try:
+            supabase_clients[2] = create_client(SUPABASE_URL_2, SUPABASE_KEY_2)
+            print("Supabase 2 inicializado correctamente.")
+        except Exception as e:
+            print(f"Error creando cliente Supabase 2: {e}")
+    if 1 in supabase_clients:
+        supabase = supabase_clients[1]
+    elif 2 in supabase_clients:
+        supabase = supabase_clients[2]
+    if len(supabase_clients) == 1:
+        print("ADVERTENCIA: falta el segundo Supabase; la rotación está desactivada.")
+    if not supabase_clients:
+        print("ERROR: no hay ningún proyecto Supabase configurado.")
+
+
+_crear_clientes_supabase()
+
+
+def _leer_control_en(cliente):
+    try:
+        r = cliente.table("app_storage").select("data").eq("Key", CONTROL_KEY).limit(1).execute()
+        if r.data and isinstance(r.data[0].get("data"), dict):
+            return r.data[0]["data"]
     except Exception as e:
-        print(f"Error crítico al crear el cliente de Supabase: {e}")
+        print(f"No se pudo leer el estado de rotación: {e}")
+    return None
+
+
+def _guardar_control_en(cliente, estado):
+    cliente.table("app_storage").upsert({"Key": CONTROL_KEY, "data": estado}).execute()
+
+
+def _leer_todas_las_filas(cliente):
+    filas = []
+    inicio = 0
+    while True:
+        respuesta = cliente.table("app_storage").select("Key,data").range(inicio, inicio + 999).execute()
+        lote = respuesta.data or []
+        filas.extend(f for f in lote if str(f.get("Key", "")) != CONTROL_KEY)
+        if len(lote) < 1000:
+            break
+        inicio += 1000
+    return filas
+
+
+def _sincronizar_proyecto(origen_numero, destino_numero):
+    """Replica claves de app_storage mediante upsert; nunca elimina filas del destino."""
+    origen = supabase_clients.get(origen_numero)
+    destino = supabase_clients.get(destino_numero)
+    if origen is None or destino is None:
+        return False, "No están disponibles los dos clientes Supabase."
+    try:
+        filas = _leer_todas_las_filas(origen)
+        copiadas = 0
+        for i in range(0, len(filas), TAMANO_LOTE_SINCRONIZACION):
+            lote = filas[i:i + TAMANO_LOTE_SINCRONIZACION]
+            if lote:
+                destino.table("app_storage").upsert(lote, on_conflict="Key").execute()
+                copiadas += len(lote)
+        return True, f"Sincronización completada: {copiadas} claves copiadas/actualizadas; no se borraron datos del destino."
+    except Exception as e:
+        return False, f"Error sincronizando Supabase {origen_numero} -> {destino_numero}: {e}"
+
+
+def _persistir_control_en_ambos():
+    for numero, cliente in supabase_clients.items():
+        try:
+            _guardar_control_en(cliente, dict(control_supabase))
+        except Exception as e:
+            print(f"Advertencia guardando control en Supabase {numero}: {e}")
+
+
+def _inicializar_doble_supabase():
+    global supabase
+    if not supabase_clients:
+        return
+    estado = None
+    # Tras una rotación el estado puede estar en cualquiera de los dos proyectos.
+    for numero in (1, 2):
+        cliente = supabase_clients.get(numero)
+        if cliente:
+            estado = _leer_control_en(cliente)
+            if estado:
+                break
+    if estado:
+        control_supabase.update(estado)
+        activo = int(control_supabase.get("active", 1))
+        if activo not in supabase_clients:
+            raise RuntimeError(f"El estado indica Supabase {activo} activo, pero no está configurado.")
+        supabase = supabase_clients[activo]
+    else:
+        if 1 not in supabase_clients:
+            raise RuntimeError("La primera inicialización requiere el Supabase 1.")
+        supabase = supabase_clients[1]
+        control_supabase.update({
+            "active": 1,
+            "period_started_at": _fecha_iso(_utc_now()),
+            "last_sync_at": None,
+            "last_sync_status": "inicializando",
+            "last_sync_message": "Primera copia desde Supabase 1 hacia Supabase 2.",
+        })
+        if 2 in supabase_clients:
+            ok, mensaje = _sincronizar_proyecto(1, 2)
+            control_supabase["last_sync_status"] = "correcta" if ok else "error"
+            control_supabase["last_sync_message"] = mensaje
+            if ok:
+                control_supabase["last_sync_at"] = _fecha_iso(_utc_now())
+            print(mensaje)
+        _persistir_control_en_ambos()
+
+
+try:
+    _inicializar_doble_supabase()
+except Exception as e:
+    print(f"ERROR inicializando doble Supabase: {e}")
+
+
+def _ciclo_sincronizacion():
+    """Sincroniza cada 3 horas y rota el Supabase activo cada 3 días."""
+    global supabase
+    while True:
+        try:
+            if len(supabase_clients) == 2:
+                with dual_lock:
+                    ahora = _utc_now()
+                    activo = int(control_supabase.get("active", 1))
+                    respaldo = 2 if activo == 1 else 1
+                    inicio = _parse_fecha(control_supabase.get("period_started_at"))
+                    ultima = _parse_fecha(control_supabase.get("last_sync_at"))
+                    toca_rotar = inicio is None or ahora - inicio >= DURACION_CICLO
+                    toca_sincronizar = ultima is None or ahora - ultima >= INTERVALO_SINCRONIZACION
+                    if toca_rotar or toca_sincronizar:
+                        # La rotación solo ocurre si la copia final termina correctamente.
+                        ok, mensaje = _sincronizar_proyecto(activo, respaldo)
+                        control_supabase["last_sync_status"] = "correcta" if ok else "error"
+                        control_supabase["last_sync_message"] = mensaje
+                        print(mensaje)
+                        if ok:
+                            control_supabase["last_sync_at"] = _fecha_iso(ahora)
+                            if toca_rotar:
+                                control_supabase["active"] = respaldo
+                                control_supabase["period_started_at"] = _fecha_iso(ahora)
+                                supabase = supabase_clients[respaldo]
+                                print(f"ROTACIÓN: Supabase {respaldo} ahora es el activo.")
+                            _persistir_control_en_ambos()
+        except Exception as e:
+            control_supabase["last_sync_status"] = "error"
+            control_supabase["last_sync_message"] = str(e)
+            print(f"Error en ciclo dual Supabase: {e}")
+        threading.Event().wait(60)  # Reintenta cada minuto si una sincronización falla.
+
+
+if len(supabase_clients) == 2:
+    threading.Thread(target=_ciclo_sincronizacion, name="supabase-dual-sync", daemon=True).start()
+
 
 # --- MEMORIA LOCAL EXCLUSIVA PARA SESIONES ACTIVAS ---
 sesiones_activas = {}
@@ -861,10 +1062,6 @@ def salud():
     except Exception as e:
         return jsonify({"status": "error", "api_version": SERVER_API_VERSION, "error": str(e)}), 503
 
-if __name__ == '__main__':
-    port = int(os.environ.get("PORT", 5000))
-    app.run(host='0.0.0.0', port=port)
-
 @app.route('/', methods=['GET'])
 def index():
     return jsonify({
@@ -872,3 +1069,24 @@ def index():
         "sistema": "Sistema POS - Servidor Activo",
         "version": SERVER_API_VERSION
     }), 200
+
+@app.route('/supabase/estado', methods=['GET'])
+def estado_supabase():
+    inicio = _parse_fecha(control_supabase.get("period_started_at"))
+    proxima = (inicio + DURACION_CICLO).isoformat() if inicio else None
+    return jsonify({
+        "ok": bool(supabase),
+        "doble_supabase": len(supabase_clients) == 2,
+        "supabase_activo": control_supabase.get("active"),
+        "ultima_sincronizacion": control_supabase.get("last_sync_at"),
+        "estado_sincronizacion": control_supabase.get("last_sync_status"),
+        "detalle_sincronizacion": control_supabase.get("last_sync_message"),
+        "proxima_rotacion": proxima,
+        "intervalo_sincronizacion_horas": 3,
+        "rotacion_dias": 3
+    }), 200
+
+
+if __name__ == '__main__':
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host='0.0.0.0', port=port)
