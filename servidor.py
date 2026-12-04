@@ -7,7 +7,7 @@ from email.mime.multipart import MIMEMultipart
 from supabase import create_client
 
 app = Flask(__name__)
-SERVER_API_VERSION = "7.0-DUAL-SUPABASE"
+SERVER_API_VERSION = "7.1-ATOMIC-STOCK-DUAL-SUPABASE"
 
 # --- CONFIGURACIÓN DE DOS PROYECTOS SUPABASE ---
 # Render: SUPABASE_URL_1 / SUPABASE_KEY_1 (principal inicial)
@@ -807,6 +807,31 @@ def eliminar_producto_servidor(prod_id):
             return jsonify({"error": f"No se pudo registrar la baja: {e}", "restaurado": restaurado}), 500
         return jsonify({"status": "success", "message": f"Producto {producto.get('nombre', pid)} eliminado del catálogo.", "producto_id": pid, "catalogo_modificado": True, "catalogo_version": catalogo_version}), 200
 
+# --- REGISTRO ATÓMICO DE VENTAS + INVENTARIO (PostgreSQL/Supabase RPC) ---
+def registrar_venta_stock_atomica(datos_venta, clave_ventas):
+    """Confirma venta/crédito y descuento de stock en UNA transacción PostgreSQL.
+
+    Requiere instalar pos_registrar_venta_atomica.sql en cada proyecto Supabase.
+    No existe fallback a dos escrituras separadas: si falta la función SQL,
+    la venta se conserva pendiente en el POS y no se confirma parcialmente.
+    """
+    if not supabase:
+        raise RuntimeError("Supabase no está disponible")
+    respuesta = supabase.rpc("pos_registrar_venta_atomica", {
+        "p_sale": datos_venta,
+        "p_sales_key": clave_ventas,
+        "p_products_key": "server_productos",
+    }).execute()
+    resultado = respuesta.data
+    if isinstance(resultado, list) and resultado:
+        resultado = resultado[0]
+    if not isinstance(resultado, dict) or not resultado.get("ok"):
+        raise RuntimeError("La función atómica no devolvió una confirmación válida")
+    if not resultado.get("duplicate"):
+        marcar_catalogo_cambiado()
+    return resultado
+
+
 # --- RUTAS DE VENTAS Y REVERSIÓN ---
 @app.route('/ventas', methods=['GET', 'POST'])
 def manejar_ventas():
@@ -817,63 +842,34 @@ def manejar_ventas():
     operacion_id = str(nueva_venta.get("operacion_id", "")).strip()
     if not operacion_id:
         return jsonify({"error": "Falta operacion_id para garantizar idempotencia"}), 400
+    items = nueva_venta.get("items", nueva_venta.get("productos", []))
+    if not isinstance(items, list) or not items:
+        return jsonify({"error": "La venta no contiene artículos válidos"}), 400
 
-    with operaciones_lock:
-        ventas = leer_json("server_ventas", [])
-        for v in ventas:
-            if str(v.get("operacion_id", "")).strip() == operacion_id:
-                return jsonify({"status": "success", "id": v.get("id"), "duplicate": True}), 200
-
-        nueva_venta["id"] = max([int(v.get("id", 0)) for v in ventas if str(v.get("id", "")).isdigit()] or [0]) + 1
-        nueva_venta["operacion_id"] = operacion_id
-        nueva_venta.setdefault("tipo", "Venta")
-
-        lista_items = nueva_venta.get("items", nueva_venta.get("productos", []))
-        try:
-            productos_server = leer_productos_estricto()
-        except Exception as e:
-            return jsonify({"error": "Inventario no disponible; venta cancelada por seguridad.", "detalle": str(e)}), 503
-        productos_antes = [dict(p) for p in productos_server]
-        errores_stock = []
-
-        for item_vendido in lista_items:
-            cod_vendido = str(item_vendido.get("codigo", "")).strip().lower()
-            id_vendido = str(item_vendido.get("id", "")).strip()
-            cant_vendida = float(item_vendido.get("cantidad", item_vendido.get("cant", 1)))
-            if cant_vendida <= 0:
-                continue
-
-            encontrados = [(i, prod) for i, prod in enumerate(productos_server)
-                           if ((id_vendido and str(prod.get("id", "")).strip() == id_vendido)
-                               if id_vendido else
-                               (cod_vendido and str(prod.get("codigo", "")).strip().casefold() == cod_vendido))]
-            if len(encontrados) > 1:
-                errores_stock.append({"codigo": cod_vendido, "error": "Identidad ambigua: más de un producto coincide"})
-                continue
-            if not encontrados:
-                errores_stock.append({"codigo": cod_vendido, "error": "Producto no encontrado"})
-                continue
-            _, prod = encontrados[0]
-            stock_actual = float(prod.get("stock", prod.get("stock_disp", 0)))
-            if stock_actual < cant_vendida:
-                errores_stock.append({"codigo": cod_vendido, "stock": stock_actual, "solicitado": cant_vendida})
-            else:
-                prod["stock"] = stock_actual - cant_vendida
-                if "stock_disp" in prod:
-                    prod["stock_disp"] = prod["stock"]
-
-        if errores_stock:
-            return jsonify({"error": "Stock insuficiente o producto no encontrado", "detalles": errores_stock}), 409
-
-        ventas.append(nueva_venta)
-        ok_save, msg_save = guardar_productos_seguro(productos_server, productos_antes, "venta")
-        if not ok_save:
-            return jsonify({"error": msg_save}), 500
-        if not guardar_json("server_ventas", ventas):
-            # Rollback exacto: restaurar el snapshot anterior, no recalcular a mano.
-            guardar_json("server_productos", productos_antes)
-            return jsonify({"error": "No se pudo guardar la venta; inventario restaurado al estado anterior"}), 500
-        return jsonify({"status": "success", "id": nueva_venta["id"], "duplicate": False, "productos": productos_server, "catalogo_version": catalogo_version}), 201
+    try:
+        with operaciones_lock:
+            resultado = registrar_venta_stock_atomica(nueva_venta, "server_ventas")
+        codigo = 200 if resultado.get("duplicate") else 201
+        return jsonify({
+            "status": "success",
+            "id": resultado.get("id"),
+            "operacion_id": operacion_id,
+            "duplicate": bool(resultado.get("duplicate")),
+            "productos": resultado.get("productos", []),
+            "catalogo_version": catalogo_version,
+            "stock_confirmado": True,
+            "transaccion_atomica": True,
+        }), codigo
+    except Exception as e:
+        print(f"VENTA NO CONFIRMADA {operacion_id}: {e}")
+        # 503 hace que el POS conserve la misma operación_id en su cola offline.
+        return jsonify({
+            "error": "No se pudo confirmar conjuntamente la venta y el inventario.",
+            "detalle": str(e),
+            "operacion_id": operacion_id,
+            "venta_confirmada": False,
+            "stock_confirmado": False,
+        }), 503
 
 
 @app.route('/ventas/<int:v_id>', methods=['PUT', 'DELETE'])
@@ -981,70 +977,42 @@ def manejar_ventas_credito():
         creditos = leer_json("server_ventas_credito", [])
         existente = next((c for c in creditos if str(c.get("operacion_id", "")).strip() == operacion_id), None)
         if existente:
-            # Permite actualizar estado/datos del mismo crédito sin volver a tocar inventario.
-            existente.update({k: v for k, v in datos.items() if k != "id"})
-            guardar_json("server_ventas_credito", creditos)
-            return jsonify({"status": "success", "id": existente.get("id"), "duplicate": True}), 200
+            # La misma operación_id nunca vuelve a descontar inventario.
+            return jsonify({"status": "success", "id": existente.get("id"), "duplicate": True,
+                            "stock_confirmado": True}), 200
 
-        # Actualización de un crédito existente por id (ej. marcar como Pagado).
+        # Actualizaciones de saldo/abonos de un crédito ya creado no son ventas nuevas.
         if datos.get("id") is not None:
             for c in creditos:
                 if str(c.get("id")) == str(datos.get("id")):
-                    estado_anterior = c.get("estado")
-                    c.update(datos)
-                    guardar_json("server_ventas_credito", creditos)
-                    return jsonify({"status": "success", "id": c.get("id"), "updated": True}), 200
+                    c.update({k: v for k, v in datos.items() if k != "items" and k != "productos"})
+                    if not guardar_json("server_ventas_credito", creditos):
+                        return jsonify({"error": "No se pudo guardar la actualización del crédito"}), 500
+                    return jsonify({"status": "success", "id": c.get("id"), "updated": True,
+                                    "stock_modificado": False}), 200
 
-        datos["id"] = max([int(c.get("id", 0)) for c in creditos if str(c.get("id", "")).isdigit()] or [0]) + 1
-        datos["operacion_id"] = operacion_id
+        items = datos.get("items", datos.get("productos", []))
+        if not isinstance(items, list) or not items:
+            return jsonify({"error": "El crédito no contiene artículos válidos"}), 400
         datos.setdefault("estado", "Pendiente")
-
-        lista_items = datos.get("items", datos.get("productos", []))
         try:
-            productos_server = leer_productos_estricto()
+            resultado = registrar_venta_stock_atomica(datos, "server_ventas_credito")
+            codigo = 200 if resultado.get("duplicate") else 201
+            return jsonify({
+                "status": "success", "id": resultado.get("id"),
+                "operacion_id": operacion_id, "duplicate": bool(resultado.get("duplicate")),
+                "productos": resultado.get("productos", []),
+                "catalogo_version": catalogo_version, "stock_confirmado": True,
+                "transaccion_atomica": True,
+            }), codigo
         except Exception as e:
-            return jsonify({"error": "Inventario no disponible; crédito cancelado por seguridad.", "detalle": str(e)}), 503
-        productos_antes = [dict(p) for p in productos_server]
-        errores_stock = []
+            print(f"CRÉDITO NO CONFIRMADO {operacion_id}: {e}")
+            return jsonify({
+                "error": "No se pudo confirmar conjuntamente el crédito y el inventario.",
+                "detalle": str(e), "operacion_id": operacion_id,
+                "venta_confirmada": False, "stock_confirmado": False,
+            }), 503
 
-        for item in lista_items:
-            cod = str(item.get("codigo", "")).strip().lower()
-            pid = str(item.get("id", "")).strip()
-            cant = float(item.get("cantidad", item.get("cant", 1)))
-            if cant <= 0:
-                continue
-            encontrados = [(i, prod) for i, prod in enumerate(productos_server)
-                           if ((pid and str(prod.get("id", "")).strip() == pid) if pid else
-                               (cod and str(prod.get("codigo", "")).strip().casefold() == cod))]
-            if len(encontrados) > 1:
-                errores_stock.append({"codigo": cod, "error": "Identidad ambigua: más de un producto coincide"})
-                continue
-            if not encontrados:
-                errores_stock.append({"codigo": cod, "error": "Producto no encontrado"})
-                continue
-            prod = encontrados[0][1]
-            stock = float(prod.get("stock", prod.get("stock_disp", 0)))
-            if stock < cant:
-                errores_stock.append({"codigo": cod, "stock": stock, "solicitado": cant})
-            else:
-                prod["stock"] = stock - cant
-                if "stock_disp" in prod:
-                    prod["stock_disp"] = prod["stock"]
-
-        if errores_stock:
-            return jsonify({"error": "Stock insuficiente o producto no encontrado", "detalles": errores_stock}), 409
-
-        creditos.append(datos)
-        ok_save, msg_save = guardar_productos_seguro(productos_server, productos_antes, "venta_credito")
-        if not ok_save:
-            return jsonify({"error": msg_save}), 500
-        if not guardar_json("server_ventas_credito", creditos):
-            # Rollback exacto usando el snapshot anterior.
-            guardar_json("server_productos", productos_antes)
-            return jsonify({"error": "No se pudo guardar el crédito; inventario restaurado al estado anterior"}), 500
-
-        marcar_catalogo_cambiado()
-        return jsonify({"status": "success", "id": datos["id"], "duplicate": False, "productos": productos_server, "catalogo_version": catalogo_version}), 201
 
 @app.route('/ventas_credito/<int:credito_id>', methods=['DELETE'])
 def revertir_venta_credito(credito_id):
