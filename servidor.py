@@ -373,7 +373,7 @@ def health_check():
 @app.route('/configuracion', methods=['GET', 'POST'])
 def manejar_configuracion():
     config_default = {
-        "url_servidor": "https://sistema-pos-20cm.onrender.com",
+        "url_servidor": "",
         "tasa_bcv": 36.50,
         "correo_destino": os.environ.get("CORREO_DESTINO", ""),
         "correo_emisor": os.environ.get("CORREO_EMISOR", ""),
